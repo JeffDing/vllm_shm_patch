@@ -1,0 +1,176 @@
+# vLLM `/dev/shm` 空间不足通用补丁
+
+## 问题原因
+
+vLLM V1（以及 `multiprocessing.shared_memory`、`ShmRingBuffer`、PyTorch 共享内存等）会在 `/dev/shm` 下创建较大的共享内存文件。容器默认的 `/dev/shm` 往往只有 64MB，启动时会报错，例如：
+
+- `OSError: [Errno 28] No space left on device`
+- `Bus error` / `SIGBUS`
+- `Unable to create shared memory`
+- 初始化阶段卡住或超时
+
+本目录提供**不修改 vLLM 源码**的通用补丁方案。
+
+## 文件说明
+
+| 文件 | 作用 |
+| --- | --- |
+| `vllm_shm_redirect.c` | LD_PRELOAD 共享库源码，把 `/dev/shm` 路径访问透明重定向到 `VLLM_SHM_DIR` |
+| `vllm_shm_redirect.so` | 编译好的共享库（aarch64 Linux，glibc） |
+| `build.sh` | 重新编译共享库 |
+| `activate.sh` | 用 `source` 加载，设置 `LD_PRELOAD` 和 `VLLM_SHM_DIR` |
+| `run_vllm.sh` | 包装启动脚本：自动创建临时重定向目录、加载补丁、运行命令并在退出时清理 |
+| `test_redirect.py` | 验证补丁是否生效的测试脚本 |
+| `fix_dev_shm_root.sh` | 有 root 权限时直接扩容 `/dev/shm` 的脚本（性能最佳） |
+
+## 方案一：有 root 权限，直接扩容 `/dev/shm`（推荐）
+
+这是性能最好、最彻底的方案：
+
+```bash
+sudo /home/openmind/vllm_patch/fix_dev_shm_root.sh 32G
+df -h /dev/shm
+```
+
+然后按原命令启动 vLLM 即可，不需要加载 `LD_PRELOAD`。
+
+如果是在 Docker/Kubernetes 中启动容器，建议在容器层面解决：
+
+- Docker：`--shm-size=32g`
+- Kubernetes：挂载 `emptyDir`，`medium: Memory` 到 `/dev/shm`（大小按需设置）
+
+如果脚本报 `remount` 失败（容器缺少 `CAP_SYS_ADMIN`），请使用下面的方案二。
+
+## 方案二：无 root 权限，LD_PRELOAD 透明重定向（通用）
+
+原理：通过 `LD_PRELOAD` 加载 `vllm_shm_redirect.so`，拦截 `shm_open`、`shm_unlink`、`open/openat`、`unlink`、`stat`、`access`、`statvfs` 等函数，把 `/dev/shm/...` 的访问透明重定向到 `VLLM_SHM_DIR`（默认 `/tmp/vllm_shm`）。vLLM 源码和系统 `/dev/shm` 挂载都不需要修改。
+
+### 方式 A：使用 `run_vllm.sh` 包装原命令（推荐）
+
+在你的原命令前加上 `/home/openmind/vllm_patch/run_vllm.sh` 即可，保留原来的所有 `export`：
+
+```bash
+export VLLM_ALL2ALL_BACKEND=none
+export VLLM_USE_V1=1
+export VLLM_ENGINE_ITERATION_TIMEOUT_S=600
+
+export PYTHONHASHSEED=0
+export ASCEND_ENABLE_USE_FABRIC_MEM=1
+export HCCL_BUFFSIZE=768
+export HCCL_BUFFSIZE_EP=768
+export VLLM_USE_V2_MODEL_RUNNER=1
+export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
+export VLLM_ENGINE_READY_TIMEOUT_S=2400
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+
+/home/openmind/vllm_patch/run_vllm.sh vllm serve /workspace/models/Qwen4-35B-A3B \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --served-model-name Qwen4 \
+    --trust-remote-code \
+    --dtype bfloat16 \
+    -tp 2 \
+    --enable-expert-parallel \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448}}'
+```
+
+`run_vllm.sh` 会自动：
+
+1. 在 `/tmp` 下创建临时目录 `/tmp/vllm_shm.XXXXXX`（可用 `VLLM_SHM_BASE_DIR` 改基目录）；
+2. 设置 `VLLM_SHM_DIR` 并追加 `LD_PRELOAD`；
+3. 运行你传入的命令；
+4. 命令退出时自动清理临时目录。
+
+如果 `.so` 不存在，`run_vllm.sh` / `activate.sh` 会自动调用 `build.sh` 编译。
+
+### 方式 B：`source activate.sh` 后运行原命令
+
+```bash
+source /home/openmind/vllm_patch/activate.sh
+# 然后直接运行原来的 vllm serve 命令
+vllm serve /workspace/models/Qwen4-35B-A3B \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --served-model-name Qwen4 \
+    --trust-remote-code \
+    --dtype bfloat16 \
+    -tp 2 \
+    --enable-expert-parallel \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448}}'
+```
+
+`activate.sh` 默认使用固定目录 `/tmp/vllm_shm`。退出 vLLM 后，确认没有进程再使用它，再手动清理：
+
+```bash
+rm -rf /tmp/vllm_shm
+```
+
+也可以先指定自己的目录：
+
+```bash
+export VLLM_SHM_DIR=/data/vllm_shm   # 需要有足够空间且可写，不能位于 /dev/shm 下
+source /home/openmind/vllm_patch/activate.sh
+```
+
+## 验证补丁
+
+```bash
+/home/openmind/vllm_patch/run_vllm.sh python3 /home/openmind/vllm_patch/test_redirect.py
+```
+
+看到 `ALL PASS` 表示 128MB 共享内存创建/读写、直接 `open`、`stat`、`access`、`unlink` 重定向均正常。
+
+也可以手动编译并验证：
+
+```bash
+cd /home/openmind/vllm_patch
+./build.sh
+LD_PRELOAD=/home/openmind/vllm_patch/vllm_shm_redirect.so \
+VLLM_SHM_DIR=/tmp/vllm_shm_test \
+python3 /home/openmind/vllm_patch/test_redirect.py
+```
+
+## 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `VLLM_SHM_DIR` | 自动选择，通常 `/tmp/vllm_shm` | 重定向目标目录，必须有足够空间且可写；不能位于 `/dev/shm` 下 |
+| `VLLM_SHM_BASE_DIR` | `/tmp` | `run_vllm.sh` 创建临时重定向目录的父目录 |
+| `VLLM_SHM_MIN_FREE_GB` | `8` | `activate.sh` 判断 `/dev/shm` 是否已经足够的阈值（整数 GiB）；足够时不启用重定向 |
+| `VLLM_PATCH_FORCE` | `0` | 设为 `1` 时强制启用重定向，即使 `/dev/shm` 空间充足 |
+| `VLLM_PATCH_ACTIVE` | 脚本设置 | `1` 表示已启用重定向，`0` 表示未启用 |
+
+## 注意事项
+
+1. **空间与性能**：目标目录建议至少预留 16GB（最低 8GB）。`/tmp` 在多数容器中位于 overlay 磁盘，功能可用，但性能不如 tmpfs；如果可以使用 root，优先用方案一扩容 `/dev/shm`。如果系统中有其他较大的 tmpfs 目录且可写，可把 `VLLM_SHM_DIR` 指向它。
+2. **透明重定向**：加载补丁后，进程内的 `/dev/shm` 访问会被透明重定向到 `VLLM_SHM_DIR`。因此不要在该进程内用 `os.path.exists("/dev/shm/...")` 判断真实 `/dev/shm` 的内容；可以在**未加载补丁的 shell** 中用 `ls -la /dev/shm` 查看真实目录。
+3. **作用范围**：只影响通过 `run_vllm.sh` 或 `source activate.sh` 启动的进程及其子进程，不修改 vLLM 源码、系统配置或其他进程。
+4. **环境变量继承**：如果 vLLM 通过 `sudo`、`systemd` 或某些守护进程启动，可能会清理 `LD_PRELOAD` / `VLLM_SHM_DIR`，导致补丁不生效。请确保启动命令直接继承当前 shell 环境。
+5. **原环境 `LD_PRELOAD` 警告**：如果看到 `ERROR: ld.so: object 'libjemalloc.so.2' from LD_PRELOAD cannot be preloaded`，这是原环境变量中已有项找不到导致的，与本补丁无关；`activate.sh` 会保留并追加原有 `LD_PRELOAD`，不会破坏其他预加载库。
+6. **清理**：`run_vllm.sh` 退出会自动清理临时目录；`activate.sh` 使用固定目录，需要手动清理；清理前确认没有 vLLM 进程仍在使用。
+7. **停止使用补丁**：新开一个 shell，或执行 `unset LD_PRELOAD VLLM_SHM_DIR VLLM_PATCH_ACTIVE`。
+
+## 常见问题
+
+**Q：启动后仍然报 `/dev/shm` 空间不足？**
+
+依次检查：
+
+```bash
+echo "$LD_PRELOAD"          # 应包含 /home/openmind/vllm_patch/vllm_shm_redirect.so
+echo "$VLLM_SHM_DIR"        # 应指向有空间且可写的目录
+df -h "$VLLM_SHM_DIR"
+ls -la /home/openmind/vllm_patch/vllm_shm_redirect.so
+```
+
+并运行 `test_redirect.py` 验证。如果 `LD_PRELOAD` 没有包含 `.so`，请使用 `run_vllm.sh` 或重新 `source activate.sh`。
+
+**Q：`/dev/shm` 扩容脚本执行失败？**
+
+容器可能没有 `CAP_SYS_ADMIN` 权限，无法 `remount`。此时使用方案二（LD_PRELOAD）即可；或在启动容器时加 `--shm-size` / 挂载内存 `emptyDir`。
+
+**Q：可以修改 vLLM 源码吗？**
+
+不需要。本补丁完全在系统调用/动态链接层工作，不修改 vLLM 源码。
