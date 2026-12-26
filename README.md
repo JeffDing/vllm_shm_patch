@@ -22,7 +22,7 @@ vLLM V1（以及 `multiprocessing.shared_memory`、`ShmRingBuffer`、PyTorch 共
 | `run_vllm.sh` | 包装启动脚本：自动创建临时重定向目录、加载补丁、运行命令并在退出时清理 |
 | `test_redirect.py` | 验证补丁是否生效的测试脚本 |
 | `fix_dev_shm_root.sh` | 有 root 权限时直接扩容 `/dev/shm` 的脚本（性能最佳） |
-| `fix_aicpu_so.sh` | 修复设备侧 AICPU kernel so（`libcpu_kernels.so`）缺失，见文末附节 |
+| `fix_aicpu_so.sh` | 修复设备侧 AICPU kernel so（`libcpu_kernels.so`）缺失（自动适配 4/8 卡），见文末附节 |
 
 ## 方案一：有 root 权限，直接扩容 `/dev/shm`（推荐）
 
@@ -185,15 +185,18 @@ ls -la /home/openmind/vllm_patch/vllm_shm_redirect.so
 **办法**（不修改 vLLM/CANN 安装文件、不需要 sudo）：
 
 ```bash
-/home/openmind/vllm_patch/fix_aicpu_so.sh          # 默认修复逻辑设备 0 1 2 3
-/home/openmind/vllm_patch/fix_aicpu_so.sh 1        # 只修复某一台
+/home/openmind/vllm_patch/fix_aicpu_so.sh              # 自动：修复所有可见设备
+/home/openmind/vllm_patch/fix_aicpu_so.sh 0 1          # 只修复指定的逻辑设备
+ASCEND_VISIBLE_DEVICES=0-7 /home/openmind/vllm_patch/fix_aicpu_so.sh   # 8 卡
 ```
+
+卡数自动确定（未传参数时）：优先 `ASCEND_RT_VISIBLE_DEVICES`，其次 `ASCEND_VISIBLE_DEVICES`（支持 `0,1,...,7` 或 `0-7` 范围），都没设置时用 `npu-smi info` 的芯片数；然后修复逻辑设备 `0..N-1`。已正常的设备会先验证并跳过，只对还失败的设备下发包（最多等 3 轮，每轮 20 秒）。
 
 脚本做的事：
 
 1. 把 `opp/Ascend/aicpu/Ascend-aicpu_legacy.tar.gz` 以 `Ascend-aicpu_syskernels.tar.gz` 的名字软链接到临时包目录 `/tmp/aicpu_syskernels_fix`；
 2. 设置 `ASCEND_AICPU_PATH` 指向该目录，对每张设备跑一个 `masked_fill_` 触发程序。TSD 发现设备 checkcode 与包不同，就通过 hdc 把包发送到设备（plog 里可见 `SendAICPUPackageSimple ... hdc send file ... success`，目标为设备侧 `/home/HwHiAiUser/hdcd/device0/<pid>_Ascend-aicpu_syskernels.tar.gz`）；发送后进程会卡在 `wait package info response`，用 `timeout 15` 杀掉即可，设备侧会继续自动解压安装 `libcpu_kernels.so`；
-3. 等 20 秒后逐卡验证 `masked_fill_` 是否成功。
+3. 等 20 秒后逐卡验证 `masked_fill_` 是否成功（失败会重试，最多 3 轮）。
 
 **注意**：
 
