@@ -22,6 +22,7 @@ vLLM V1（以及 `multiprocessing.shared_memory`、`ShmRingBuffer`、PyTorch 共
 | `run_vllm.sh` | 包装启动脚本：自动创建临时重定向目录、加载补丁、运行命令并在退出时清理 |
 | `test_redirect.py` | 验证补丁是否生效的测试脚本 |
 | `fix_dev_shm_root.sh` | 有 root 权限时直接扩容 `/dev/shm` 的脚本（性能最佳） |
+| `fix_aicpu_so.sh` | 修复设备侧 AICPU kernel so（`libcpu_kernels.so`）缺失，见文末附节 |
 
 ## 方案一：有 root 权限，直接扩容 `/dev/shm`（推荐）
 
@@ -174,3 +175,29 @@ ls -la /home/openmind/vllm_patch/vllm_shm_redirect.so
 **Q：可以修改 vLLM 源码吗？**
 
 不需要。本补丁完全在系统调用/动态链接层工作，不修改 vLLM 源码。
+
+## 附：AICPU `open so failed` 修复（`fix_aicpu_so.sh`）
+
+**现象**：warmup/推理时报 `errcode:11002, msg:open so failed`，参数为 `soName=libcpu_kernels.so, kernelName=MaskedFill`。
+
+**根因**：当前 CANN `9.3.0.P253` 的 `opp/Ascend/aicpu/` 下只有 `Ascend-aicpu_legacy.tar.gz`，没有 TSD 期望的 `Ascend-aicpu_syskernels.tar.gz`；TSD 日志报 `cannot find aicpu packages`，因此从未把 AICPU 包下发给设备，设备侧 `/usr/lib64/aicpu_kernels/0/aicpu_kernels_device/libcpu_kernels.so` 不存在（设备日志：`So not exist ... currentSoFile=.../libcpu_kernels.so`）。这是**按设备**的状态：某张卡拿到包后，该卡就正常；其他卡仍失败。
+
+**办法**（不修改 vLLM/CANN 安装文件、不需要 sudo）：
+
+```bash
+/home/openmind/vllm_patch/fix_aicpu_so.sh          # 默认修复逻辑设备 0 1 2 3
+/home/openmind/vllm_patch/fix_aicpu_so.sh 1        # 只修复某一台
+```
+
+脚本做的事：
+
+1. 把 `opp/Ascend/aicpu/Ascend-aicpu_legacy.tar.gz` 以 `Ascend-aicpu_syskernels.tar.gz` 的名字软链接到临时包目录 `/tmp/aicpu_syskernels_fix`；
+2. 设置 `ASCEND_AICPU_PATH` 指向该目录，对每张设备跑一个 `masked_fill_` 触发程序。TSD 发现设备 checkcode 与包不同，就通过 hdc 把包发送到设备（plog 里可见 `SendAICPUPackageSimple ... hdc send file ... success`，目标为设备侧 `/home/HwHiAiUser/hdcd/device0/<pid>_Ascend-aicpu_syskernels.tar.gz`）；发送后进程会卡在 `wait package info response`，用 `timeout 15` 杀掉即可，设备侧会继续自动解压安装 `libcpu_kernels.so`；
+3. 等 20 秒后逐卡验证 `masked_fill_` 是否成功。
+
+**注意**：
+
+- 修复是一次性的，`libcpu_kernels.so` 装在设备侧文件系统里，重启 vLLM / 重开 shell 后依然有效，无需每次启动前重跑；
+- 之后启动 vLLM **不要**设置 `ASCEND_AICPU_PATH` 指向包目录（保持默认 `/usr/local/Ascend/...`），否则每次启动可能重新触发发送并卡住；
+- 如果某张卡仍失败，检查 `~/ascend/log/run/device-<d>/` 与 `~/ascend/log/run/plog/plog-<pid>*` 是否出现 `hdc send file ... success` 和 `RunCpuKernel from so libcpu_kernels.so success`；
+- 该办法是用同版本 legacy 包改名作为 syskernels 包下发，属于版本内的非侵入规避；如果后续升级驱动/CANN（带完整 syskernels 包）就不需要了。
