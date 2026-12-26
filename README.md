@@ -63,8 +63,9 @@ export VLLM_USE_V2_MODEL_RUNNER=1
 export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
 export VLLM_ENGINE_READY_TIMEOUT_S=2400
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export ASCEND_VISIBLE_DEVICES=0,3,4,5   # 可见设备（按实际卡号改；8 卡可用 0-7）
 
-/home/openmind/vllm_patch/run_vllm.sh vllm serve /workspace/models/Qwen4-35B-A3B \
+/home/openmind/vllm_patch/run_vllm.sh vllm serve /home/openmind/models/Qwen4-35B-A3B \
     --host 127.0.0.1 \
     --port 8000 \
     --served-model-name Qwen4 \
@@ -73,8 +74,17 @@ export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     -tp 2 \
     --enable-expert-parallel \
     --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-    --limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448}}'
+    --limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448}}' \
+    --max-model-len 4096 \
+    --gpu-memory-utilization 0.95 \
+    --max-num-seqs 128 \
+    --additional-config '{"engram_config":{"cpu_offload":false}}'
 ```
+
+> **必须带上的启动参数**（缺了会在启动时报错）：
+> - `--additional-config '{"engram_config":{"cpu_offload":false}}'`：当前驱动 24.1.rc2.1 不支持 UVA host 注册，不加会报 `aclrtHostRegisterV2 failed: rc=207000`；
+> - `--max-model-len 4096 --gpu-memory-utilization 0.95 --max-num-seqs 128`：限制显存/KV 分配，避免超出 NPU 显存或触发 KV cache/Mamba 限制；
+> - 模型路径按实际目录填写（本机为 `/home/openmind/models/Qwen4-35B-A3B`，`/workspace/models/...` 在本机不存在）。
 
 `run_vllm.sh` 会自动：
 
@@ -90,7 +100,7 @@ export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 ```bash
 source /home/openmind/vllm_patch/activate.sh
 # 然后直接运行原来的 vllm serve 命令
-vllm serve /workspace/models/Qwen4-35B-A3B \
+vllm serve /home/openmind/models/Qwen4-35B-A3B \
     --host 127.0.0.1 \
     --port 8000 \
     --served-model-name Qwen4 \
@@ -99,7 +109,11 @@ vllm serve /workspace/models/Qwen4-35B-A3B \
     -tp 2 \
     --enable-expert-parallel \
     --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-    --limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448}}'
+    --limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448}}' \
+    --max-model-len 4096 \
+    --gpu-memory-utilization 0.95 \
+    --max-num-seqs 128 \
+    --additional-config '{"engram_config":{"cpu_offload":false}}'
 ```
 
 `activate.sh` 默认使用固定目录 `/tmp/vllm_shm`。退出 vLLM 后，确认没有进程再使用它，再手动清理：
