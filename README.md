@@ -15,7 +15,7 @@ vLLM V1（以及 `multiprocessing.shared_memory`、`ShmRingBuffer`、PyTorch 共
 
 | 文件 | 作用 |
 | --- | --- |
-| `vllm_shm_redirect.c` | LD_PRELOAD 共享库源码，把 `/dev/shm` 路径访问透明重定向到 `VLLM_SHM_DIR` |
+| `vllm_shm_redirect.c` | LD_PRELOAD 共享库源码，把 `/dev/shm` 路径访问（含目录、FIFO、Unix Socket）透明重定向到 `VLLM_SHM_DIR` |
 | `vllm_shm_redirect.so` | 编译好的共享库（aarch64 Linux，glibc） |
 | `build.sh` | 重新编译共享库 |
 | `activate.sh` | 用 `source` 加载，设置 `LD_PRELOAD` 和 `VLLM_SHM_DIR` |
@@ -44,7 +44,9 @@ df -h /dev/shm
 
 ## 方案二：无 root 权限，LD_PRELOAD 透明重定向（通用）
 
-原理：通过 `LD_PRELOAD` 加载 `vllm_shm_redirect.so`，拦截 `shm_open`、`shm_unlink`、`open/openat`、`unlink`、`stat`、`access`、`statvfs` 等函数，把 `/dev/shm/...` 的访问透明重定向到 `VLLM_SHM_DIR`（默认 `/tmp/vllm_shm`）。vLLM 源码和系统 `/dev/shm` 挂载都不需要修改。
+原理：通过 `LD_PRELOAD` 加载 `vllm_shm_redirect.so`，拦截 `shm_open`、`shm_unlink`、`open/openat`、`unlink/unlinkat`、`stat/fstatat/statx`、`access`、`statvfs/statfs`、`rename/renameat/renameat2`，以及目录与 IPC 相关的 `mkdir/mkdirat`、`rmdir`、`mkfifo/mkfifoat`、`opendir`、`chmod/fchmodat`、`chdir`、`truncate`、`bind/connect`（AF_UNIX），把 `/dev/shm/...` 的访问统一透明重定向到 `VLLM_SHM_DIR`（默认 `/tmp/vllm_shm`）。vLLM 源码和系统 `/dev/shm` 挂载都不需要修改。
+
+> 早期版本只拦截了文件读写相关函数，没有拦截 `mkdir/mkfifo/opendir/bind` 等目录与 Unix Socket 操作。vllm-omni 的 `SharedMemoryConnector` 会在 `/dev/shm` 下创建可见性目录、唤醒 FIFO 和锁文件，并可能由 `api_server_shared_dir` 在 `/dev/shm` 下创建带 Unix Socket 的临时目录；旧补丁会导致这些路径一部分落在真实 `/dev/shm`、一部分落在 `VLLM_SHM_DIR`，从而出现 `SharedMemoryConnector cannot see stage ... shared memory` 或连接失败。当前版本已统一重定向，适用于 MiniMax-H3 等多阶段 omni 部署。
 
 ### 方式 A：使用 `run_vllm.sh` 包装原命令（推荐）
 
@@ -135,7 +137,7 @@ source /home/openmind/vllm_patch/activate.sh
 /home/openmind/vllm_patch/run_vllm.sh python3 /home/openmind/vllm_patch/test_redirect.py
 ```
 
-看到 `ALL PASS` 表示 128MB 共享内存创建/读写、直接 `open`、`stat`、`access`、`unlink` 重定向均正常。
+看到 `ALL PASS` 表示 128MB 共享内存创建/读写、`open`/`stat`/`access`/`unlink`、`mkdir`/`mkfifo`/`opendir`/`rmtree`、`tempfile.mkdtemp(dir="/dev/shm")` + Unix Socket `bind/connect` 重定向均正常，且真实 `/dev/shm` 中没有残留测试文件。
 
 也可以手动编译并验证：
 
@@ -156,6 +158,42 @@ python3 /home/openmind/vllm_patch/test_redirect.py
 | `VLLM_SHM_MIN_FREE_GB` | `8` | `activate.sh` 判断 `/dev/shm` 是否已经足够的阈值（整数 GiB）；足够时不启用重定向 |
 | `VLLM_PATCH_FORCE` | `0` | 设为 `1` 时强制启用重定向，即使 `/dev/shm` 空间充足 |
 | `VLLM_PATCH_ACTIVE` | 脚本设置 | `1` 表示已启用重定向，`0` 表示未启用 |
+
+## 附：MiniMax-H3（vllm-omni）启动示例
+
+MiniMax-H3 的 T2VA/FL2VA 多阶段流水线默认使用 `SharedMemoryConnector`（阶段间通过 `/dev/shm` 传数据，并在 `/dev/shm` 下创建可见性目录、FIFO 和 Unix Socket），同时 vLLM/omni 还会创建较大的 POSIX 共享内存段，64MB 的 `/dev/shm` 必然不足。
+
+在保留原命令全部参数的前提下，只在最前面加上 `/home/openmind/vllm_patch/run_vllm.sh`：
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export DLO_RESIDENT_LAYERS=0
+export VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=18000
+export VLLM_OMNI_VIDEO_SYNC_TIMEOUT=18000
+
+/home/openmind/vllm_patch/run_vllm.sh vllm serve /home/openmind/models/MiniMax-H3 \
+  --omni \
+  --task-type t2va \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --trust-remote-code \
+  --tensor-parallel-size 2 \
+  --text-encoder-tp-size 2 \
+  --vae-patch-parallel-size 2 \
+  --vae-parallel-mode tile \
+  --vae-use-tiling \
+  --enable-distributed-layerwise-offload \
+  --dlo-no-use-allgather \
+  --dlo-resident-layers ${DLO_RESIDENT_LAYERS} \
+  --enforce-eager
+```
+
+注意：
+
+- 必须让整个部署（包括所有 `spawn` 子进程）继承同一个 `VLLM_SHM_DIR` 和 `LD_PRELOAD`；`run_vllm.sh` 会自动做到这一点。不要只给主进程加、也不要用不同目录分别启动各阶段，否则阶段间无法通过共享内存通信。
+- 如果使用 `source activate.sh` 方式，请确保所有阶段在同一个 shell 环境中启动（默认固定目录 `/tmp/vllm_shm`）。
+- 目标目录需要至少 16GB 以上可用空间（`/tmp` 当前有 TB 级空间）；建议定期清理 `/tmp/vllm_shm*` 残留（仅在没有相关进程运行时）。
 
 ## 注意事项
 

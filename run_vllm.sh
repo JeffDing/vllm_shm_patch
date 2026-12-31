@@ -27,6 +27,8 @@ else
     }
 fi
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 export VLLM_SHM_DIR="$SHM_DIR"
 
 source "$SCRIPT_DIR/activate.sh"
