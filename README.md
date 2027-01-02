@@ -23,6 +23,9 @@ vLLM V1（以及 `multiprocessing.shared_memory`、`ShmRingBuffer`、PyTorch 共
 | `test_redirect.py` | 验证补丁是否生效的测试脚本 |
 | `fix_dev_shm_root.sh` | 有 root 权限时直接扩容 `/dev/shm` 的脚本（性能最佳） |
 | `fix_aicpu_so.sh` | 修复设备侧 AICPU kernel so（`libcpu_kernels.so`）缺失（自动适配 4/8 卡），见文末附节 |
+| `sitecustomize.py` | NPU 运行时兼容补丁（Python 启动自动加载）：把 CUDA-only 第三方库（stepaudio2 等）的 `.cuda()` / `device='cuda'` / `autocast('cuda')` / `torch.cuda.*` 重定向到 NPU，并为 `torchaudio.load` 提供 soundfile 后端。配合 `PYTHONPATH` 注入使用，见 MiniCPM-o 5.5 部署节 |
+| `test_duplex_smoke.py` | MiniCPM-o 5.5 duplex 全链路（Thinker+Talker+TTS）端到端冒烟脚本 |
+| `backup_stepaudio2_old/` | 升级 minicpmo-utils 2.0.2 前的旧版 stepaudio2 备份（其 HiFT 结构与 5.5 资产不匹配，勿直接使用） |
 
 ## 方案一：有 root 权限，直接扩容 `/dev/shm`（推荐）
 
@@ -158,6 +161,102 @@ python3 /home/openmind/vllm_patch/test_redirect.py
 | `VLLM_SHM_MIN_FREE_GB` | `8` | `activate.sh` 判断 `/dev/shm` 是否已经足够的阈值（整数 GiB）；足够时不启用重定向 |
 | `VLLM_PATCH_FORCE` | `0` | 设为 `1` 时强制启用重定向，即使 `/dev/shm` 空间充足 |
 | `VLLM_PATCH_ACTIVE` | 脚本设置 | `1` 表示已启用重定向，`0` 表示未启用 |
+
+## 附：MiniCPM-o 5.5（Ascend 910B2）部署指南
+
+MiniCPM-o 5.5 的 duplex 语音模式（Thinker + Talker + TTS 全链路）在 Ascend 910B2 上无法直接启动：TTS 的第三方 `stepaudio2` 包内有 28 处硬编码 CUDA，而本机是 torch(CPU 构建) + torch_npu 环境，stage2 启动即崩（`Torch not compiled with CUDA enabled`）。上游 NPU CI 只验证过 Thinker-only，完整 TTS 链路无官方支持。以下方案**不修改任何项目源码**，全部通过外部补丁解决，已实测端到端跑通（语音合成有输出）。
+
+### 前置条件
+
+| 项 | 要求 |
+| --- | --- |
+| 硬件 | Ascend 910B2 × 4（driver 24.1.rc2.1 + CANN 9.3.0.P253） |
+| 三包版本 | vllm 0.36.0 / vllm-omni 0.36.0rc2.dev172+gee5a96127 / vllm-ascend 0.30.0.post2.dev1409（三包版本必须对齐，详见 git 记录） |
+| minicpmo-utils | `pip install --no-deps minicpmo-utils==2.0.2`（CI 同款；其 stepaudio2 的 Token2wav 与 5.5 的 causal vocoder 资产结构自洽，旧版 0.1.0 会 size mismatch） |
+| 模型 | `/home/openmind/models/MiniCPM`（含 `assets/token2wav_causal_vocoder/`，TTS 资产在此） |
+| 部署配置 | `/home/openmind/vllm_minicpm/vllm-omni/recipes/OpenBMB/MiniCPM-o-5_5-910B2.yaml`（TP4 占满 4 卡，可按需改并发参数） |
+| NPU 补丁 | 本目录 `sitecustomize.py`（已就位，无需操作） |
+
+### 拉起服务
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+
+PYTHONPATH=/home/openmind/vllm_patch:$PYTHONPATH \
+/home/openmind/vllm_patch/run_vllm.sh vllm serve /home/openmind/models/MiniCPM \
+  --deploy-config /home/openmind/vllm_minicpm/vllm-omni/recipes/OpenBMB/MiniCPM-o-5_5-910B2.yaml \
+  --parallel-stage-init \
+  --trust-remote-code \
+  --host 127.0.0.1 \
+  --stage-init-timeout 650 \
+  --init-timeout 750 \
+  --port 8000 \
+  --omni
+```
+
+要点：
+
+- **`PYTHONPATH` 只能追加、不能覆盖**：`$PYTHONPATH` 里已有 CANN 的 `acl` 模块路径，覆盖后所有 NPU worker 会报 `No module named 'acl'`。若当前 shell 本来没有 `PYTHONPATH`，直接写 `PYTHONPATH=/home/openmind/vllm_patch`。
+- `sitecustomize.py` 由 Python 解释器启动时自动加载（vllm 的所有 spawn 子进程同样继承生效），日志中应出现 `[npu_compat] 已启用 CUDA->NPU 运行时重定向 ...`。
+- 初始化约 4–6 分钟（三 stage 并行加载，stage0 为 TP4）。看到 `Application startup complete` 即就绪；启动日志中不应出现 `gamma is on cpu`。
+- 该服务为 duplex 语音模式：语音会话走 `/v1/realtime` WebSocket；`/v1/chat/completions`、`/v1/audio/speech` 等 HTTP 端点不可用（返回 404 属正常）。
+
+### 验证服务
+
+```bash
+# 1. 模型已注册
+curl -s http://127.0.0.1:8000/v1/models
+
+# 2. duplex 全链路冒烟（发一段语音，验证 Thinker+Talker+TTS 全链路，audio_bytes > 0 即通过）
+PYTHONPATH=/home/openmind/vllm_patch:$PYTHONPATH \
+    python3 /home/openmind/vllm_patch/test_duplex_smoke.py
+```
+
+`test_duplex_smoke.py` 默认连 `ws://127.0.0.1:8000/v1/realtime`、模型 `/home/openmind/models/MiniCPM`，输入音频取自 vllm-omni 仓库 `tests/assets/minicpmo_4_5/duplex_recognition/input_16k.wav`（如无则先在该目录 `tar xJf inputs.tar.xz` 解压）。改端口/模型/音频直接编辑脚本头部的常量。
+
+### 停止服务
+
+按 PID 精确清理（**不要**用 `pkill -f vllm` 这类模式匹配，会把命令行里含 "vllm" 字样的当前 shell 一起杀掉）：
+
+```bash
+ps aux | grep -E "vllm serve|EngineCore" | grep -v grep | awk '{print $2}' > /tmp/vllm_pids.txt
+while read p; do kill "$p" 2>/dev/null; done < /tmp/vllm_pids.txt
+```
+
+### 常见问题
+
+| 现象 | 原因 / 处理 |
+| --- | --- |
+| `gamma is on cpu`（stage0/stage1 崩） | `sitecustomize.py` 未加载：确认 `PYTHONPATH` 含补丁目录、启动日志出现 `[npu_compat]` 行 |
+| `No module named 'acl'` | `PYTHONPATH` 被覆盖、丢失 CANN 路径：改为追加（`补丁路径:$PYTHONPATH`） |
+| `Torch not compiled with CUDA enabled` | 补丁未生效或 stepaudio2 为旧版：确认 minicpmo-utils==2.0.2 且补丁已加载 |
+| `libnvrtc.so.13` / torchcodec `OSError` | torchaudio 的 soundfile fallback 未生效：确认补丁加载日志 |
+| `Address already in use` | 残留进程占用端口：按上面"停止服务"的 PID 方式清理后重启 |
+| 补丁临时禁用 | 环境变量 `VLLM_NPU_COMPAT=0`（真 CUDA 环境下补丁自动 no-op，无需手动禁用） |
+
+### 补丁通用性与对其他模型的影响
+
+`sitecustomize.py` 是守门式通用补丁，不绑定 MiniCPM，重定向的是通用 CUDA 语义，对正常 NPU 模型（Qwen、DeepSeek 等）基本透明：
+
+**三重护栏**：
+
+1. 只在 `torch.cuda` 不可用且 `torch_npu` 可用时安装——真 CUDA 环境、纯 CPU 环境完全 no-op；
+2. 环境变量 `VLLM_NPU_COMPAT=0` 一键禁用；
+3. **按 `PYTHONPATH` 注入生效**——启动命令不携带补丁路径前缀就完全不加载。
+
+**语义上只重定向 CUDA**：`.cuda()` / `device='cuda'` / `autocast('cuda')` / `torch.cuda.*` 映射到对应 NPU；显式 `device='npu'` / `'cpu'` 的代码、CPU 上下文、`*_like` 跟随输入等语义均原样保留（已通过 30 项单元测试校准）。正常 NPU 模型不会调用 CUDA 语义，补丁全部穿透；vllm-ascend 自身的 NPU 适配代码也不经过这些调用点。
+
+**三个边界点**：
+
+1. `torchaudio.load` 的 soundfile 后端格式覆盖比 torchcodec 窄（wav/flac/ogg 没问题，冷门压缩格式可能失败）；
+2. 所有工厂函数 / `to()` 调用多一层 Python wrapper（微秒级），NPU 推理热路径上可忽略，极端性能敏感场景可自行测量；
+3. CPU 版 torch 下 `.cuda()` 原本抛 AssertionError，补丁后改为成功移到 NPU——若有代码依赖该异常做分支，行为会变（极少见）。
+
+**实践建议**：
+
+- **部署其他模型**：启动命令不带 `PYTHONPATH=/home/openmind/vllm_patch:...` 前缀即可，零影响；
+- **其他模型也依赖 CUDA-only 第三方库**：本补丁可直接复用，无需改一行；
+- **避免**把补丁路径写进全局环境变量（如 `~/.bashrc` 的 `PYTHONPATH`），那会波及所有 Python 进程；按启动命令注入的作用域是精确的。
 
 ## 附：MiniMax-H3（vllm-omni）启动示例
 
