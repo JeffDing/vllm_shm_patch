@@ -25,7 +25,6 @@ vLLM V1（以及 `multiprocessing.shared_memory`、`ShmRingBuffer`、PyTorch 共
 | `fix_aicpu_so.sh` | 修复设备侧 AICPU kernel so（`libcpu_kernels.so`）缺失（自动适配 4/8 卡），见文末附节 |
 | `sitecustomize.py` | NPU 运行时兼容补丁（Python 启动自动加载）：把 CUDA-only 第三方库（stepaudio2 等）的 `.cuda()` / `device='cuda'` / `autocast('cuda')` / `torch.cuda.*` 重定向到 NPU，并为 `torchaudio.load` 提供 soundfile 后端。配合 `PYTHONPATH` 注入使用，见 MiniCPM-o 5.5 部署节 |
 | `test_duplex_smoke.py` | MiniCPM-o 5.5 duplex 全链路（Thinker+Talker+TTS）端到端冒烟脚本 |
-| `backup_stepaudio2_old/` | 升级 minicpmo-utils 2.0.2 前的旧版 stepaudio2 备份（其 HiFT 结构与 5.5 资产不匹配，勿直接使用） |
 
 ## 方案一：有 root 权限，直接扩容 `/dev/shm`（推荐）
 
